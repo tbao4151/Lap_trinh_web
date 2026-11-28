@@ -1,0 +1,98 @@
+name: Verify standalone CAS HOA PHP/MySQL package
+on:
+  push:
+    branches:
+      - qa/source-package-smoke-20261128
+
+jobs:
+  install-and-http-smoke:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: test-local-only
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -ptest-local-only"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: pdo_mysql, mbstring, fileinfo, curl
+      - name: Get database client
+        run: |
+          if ! command -v mysql >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y default-mysql-client; fi
+      - name: Syntax checks for all PHP and shipped JavaScript
+        shell: bash
+        run: |
+          set -euo pipefail
+          find . -name '*.php' -print0 | xargs -0 -n1 php -l >/tmp/php-lint.txt
+          echo "PHP files linted: $(wc -l </tmp/php-lint.txt)"
+          for f in $(find assets/js -type f -name '*.js'); do node --check "$f"; done
+          echo "JavaScript syntax OK"
+      - name: Import combined install SQL on fresh MySQL
+        shell: bash
+        env:
+          MYSQL_PWD: test-local-only
+        run: |
+          set -euo pipefail
+          mysql -h127.0.0.1 -P3306 -uroot --default-character-set=utf8mb4 < database/install.sql
+          mysql -h127.0.0.1 -P3306 -uroot cas_hoa --batch --raw --skip-column-names -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='cas_hoa' AND table_type='BASE TABLE'; SELECT COUNT(*) FROM products; SELECT COUNT(*) FROM products WHERE image LIKE 'assets/images/cashoa_catalog/%'; SELECT COUNT(*) FROM product_images WHERE path LIKE 'assets/images/cashoa_catalog/%';" >/tmp/counts.txt
+          cat /tmp/counts.txt
+          test "$(sed -n '1p' /tmp/counts.txt)" = "26"
+          test "$(sed -n '2p' /tmp/counts.txt)" = "46"
+          test "$(sed -n '3p' /tmp/counts.txt)" = "35"
+          test "$(sed -n '4p' /tmp/counts.txt)" = "55"
+      - name: Verify all shipped catalog files and create Owner account
+        shell: bash
+        env:
+          DB_HOST: 127.0.0.1
+          DB_PORT: '3306'
+          DB_NAME: cas_hoa
+          DB_USER: root
+          DB_PASSWORD: test-local-only
+          CAS_ADMIN_EMAIL: owner-demo@example.com
+          CAS_ADMIN_PASSWORD: 'DemoPassword123!'
+          CAS_ADMIN_ROLE: owner
+          MYSQL_PWD: test-local-only
+        run: |
+          set -euo pipefail
+          test "$(find assets/images/cashoa_catalog -type f | wc -l)" = "55"
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          rows=subprocess.check_output(['mysql','-h127.0.0.1','-P3306','-uroot','-N','cas_hoa','-e', "SELECT path FROM product_images WHERE path LIKE 'assets/images/cashoa_catalog/%'"], text=True).splitlines()
+          missing=[p for p in rows if not Path(p).is_file() or Path(p).stat().st_size<100]
+          assert not missing, missing
+          print('Database image references resolve: ', len(rows))
+          PY
+          php scripts/create-admin.php
+          test "$(mysql -h127.0.0.1 -P3306 -uroot -N cas_hoa -e "SELECT COUNT(*) FROM users u JOIN roles r ON r.role_id=u.role_id WHERE r.name='owner' AND u.email='owner-demo@example.com'")" = "1"
+          echo "Owner account created"
+      - name: Start PHP 8.2 web server and check customer/Admin routes
+        shell: bash
+        env:
+          DB_HOST: 127.0.0.1
+          DB_PORT: '3306'
+          DB_NAME: cas_hoa
+          DB_USER: root
+          DB_PASSWORD: test-local-only
+        run: |
+          set -euo pipefail
+          PHP_CLI_SERVER_WORKERS=4 php -S 127.0.0.1:8765 -t . > /tmp/php-server.log 2>&1 &
+          PID=$!
+          trap 'kill "$PID" 2>/dev/null || true; cat /tmp/php-server.log' EXIT
+          sleep 3
+          for path in / /san-pham.php /tu-van-hoa.php /dang-nhap.php /dang-ky.php /gio-hang.php /tin-tuc.php /lien-he.php /admin/dang-nhap.php /assets/vendor/bootstrap/bootstrap.min.css /assets/js/main-r2.js; do
+            code="$(curl -sS -o /tmp/response.html -w '%{http_code}' "http://127.0.0.1:8765$path")"
+            echo "$code $path $(wc -c </tmp/response.html) bytes"
+            if [ "$code" != "200" ]; then echo "Response:"; head -c 800 /tmp/response.html || true; exit 1; fi
+            if grep -Eqi 'Uncaught|Fatal error|PDOException' /tmp/response.html; then head -c 900 /tmp/response.html; exit 1; fi
+          done
+          echo "All customer/Admin smoke HTTP routes passed"
